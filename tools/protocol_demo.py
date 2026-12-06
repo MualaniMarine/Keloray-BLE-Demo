@@ -88,37 +88,42 @@ def correlate(events):
     return requests
 
 
-def describe_actions(data, *, chinese=False):
-    fields = []
+def describe_action_fields(data, *, chinese=False):
+    """Yield each known tag with its description, and flag any trailing unknown data."""
     while data and any(data):
         if data.startswith(b"\x83\xc0") and len(data) >= 8:
             values = [(v * 100 + 127) // 255 for v in data[2:6]]
             if chinese:
-                fields.append("、".join(f"通道 {i} {value}%" for i, value in enumerate(values, 1)))
+                text = "、".join(f"通道 {i} {value}%" for i, value in enumerate(values, 1))
             else:
-                fields.append("channels " + "/".join(map(str, values)) + "%")
+                text = "channels " + "/".join(map(str, values)) + "%"
+            yield 0x83, text
             data = data[8:]
             continue
         if len(data) < 2:
-            fields.append("有未识别字段" if chinese else f"other bytes {data.hex(' ')}")
+            yield None, "有未识别字段" if chinese else f"other bytes {data.hex(' ')}"
             break
         tag, value = data[:2]
         if tag == 0x10 and value in (0, 1):
-            fields.append(("关灯", "开灯")[value] if chinese else ("off", "on")[value])
+            text = ("关灯", "开灯")[value] if chinese else ("off", "on")[value]
         elif tag == 0x11:
-            fields.append(f"总亮度 {(value * 100 + 127) // 255}%" if chinese
-                          else f"master {value * 100 / 255:.1f}% (0x{value:02X})")
+            text = (f"总亮度 {(value * 100 + 127) // 255}%" if chinese
+                    else f"master {value * 100 / 255:.1f}% (0x{value:02X})")
         elif tag == 0x41:
             ms = transition_ms(value)
             if chinese:
-                fields.append(f"渐变 {ms / 1000:g} 秒" if ms is not None else "渐变时长未指定")
+                text = f"渐变 {ms / 1000:g} 秒" if ms is not None else "渐变时长未指定"
             else:
-                fields.append(f"fade {ms / 1000:g} s" if ms is not None else "fade unspecified")
+                text = f"fade {ms / 1000:g} s" if ms is not None else "fade unspecified"
         else:
-            fields.append("有未识别字段" if chinese else f"other bytes {data.hex(' ')}")
+            yield None, "有未识别字段" if chinese else f"other bytes {data.hex(' ')}"
             break
+        yield tag, text
         data = data[2:]
-    return ("，" if chinese else ", ").join(fields)
+
+
+def describe_actions(data, *, chinese=False):
+    return ("，" if chinese else ", ").join(text for _, text in describe_action_fields(data, chinese=chinese))
 
 
 def description(request):

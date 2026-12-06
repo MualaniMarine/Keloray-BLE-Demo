@@ -2,6 +2,7 @@
 
 import argparse
 from base64 import urlsafe_b64decode, urlsafe_b64encode
+from contextlib import ExitStack, contextmanager
 from datetime import time as wall_time
 from hashlib import sha256
 import json
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 from threading import Thread
 import time
+from unicodedata import east_asian_width
 
 from Crypto.Cipher import PKCS1_OAEP
 from Crypto.Hash import SHA1, SHA256
@@ -26,7 +28,7 @@ from decode_keloray_hci import (
 from keloray_timer import (
     DELETE, GET, GET_ALL_BITMAP, RESULT, SET, STATUS, STATUS_ALL_BITMAP, TIMER_COMMAND, WeeklyTimer, wire_payloads,
 )
-from protocol_demo import DAYS, describe_actions, exact_transition, make_weekly, percent_byte, set_request
+from protocol_demo import DAYS, describe_action_fields, describe_actions, exact_transition, make_weekly, percent_byte, set_request
 
 
 PACKAGE = "dev.betterkeloray.demo"
@@ -35,6 +37,8 @@ READ_TAG = 0x15
 STATUS_TAG = 0x19
 WRITE_TAG = 0x16
 STATUS_FIELDS = {"power": (0x10, b"\x10"), "master": (0x11, b"\x11"), "channels": (0x83, b"\x83\xc0")}
+READ_OPERATIONS = {"status", "timers", "read-slot", "list-timers"}
+WRITE_OPERATIONS = {"write-slot", "delete-slot", "clear-timers", "power", "master", "channels"}
 MAX_SEQUENCE = 0xFFFFF
 DEFAULT_STATE = Path(__file__).resolve().parents[1] / "android-demo" / "build" / "probe-state.json"
 HCI_DIRECTORY = "/data/misc/bluetooth/logs"
@@ -219,6 +223,13 @@ def collect_radio(serial, mac, frames, listen_ms, wide_scan=False):
     raise ValueError("No Android demo completion event. Check that the APK is installed, opened and permitted to use Bluetooth.")
 
 
+def authenticated_lamp_frame(body, pairing):
+    frame = open_network_pdu(bytes.fromhex(body), pairing.privacy_key, pairing.transport_key, pairing.iv_index)
+    if frame and frame.source == pairing.lamp and frame.network_id == pairing.network_id:
+        return frame
+    return None
+
+
 def unpack_events(events, pairing):
     accepted = []
     seen = set()
@@ -237,13 +248,161 @@ def unpack_events(events, pairing):
             if body in seen:
                 continue
             seen.add(body)
-            frame = open_network_pdu(bytes.fromhex(body), pairing.privacy_key,
-                                     pairing.transport_key, pairing.iv_index)
-            if frame and frame.source == pairing.lamp and frame.network_id == pairing.network_id:
+            frame = authenticated_lamp_frame(body, pairing)
+            if frame is not None:
                 accepted.append((index, "light", frame))
         elif entry.startswith("ERROR "):
             raise RadioError(entry[6:], sent)
     return sent, received, accepted
+
+
+class ReadStream:
+    """Consume live advertising events and stop a request as soon as it has a valid reply."""
+    def __init__(self, process, send, pairing, *, platform, prefix="", send_many=None):
+        self.process, self.send, self.pairing = process, send, pairing
+        self.platform, self.prefix = platform, prefix
+        self.send_many = send_many
+        self.messages = Queue()
+        self.notes = []
+        self.request = 0
+        self.last_send = time.monotonic()
+        self.reader = Thread(target=self.forward, daemon=True)
+        self.reader.start()
+
+    def forward(self):
+        try:
+            for line in self.process.stdout:
+                if line.startswith(self.prefix):
+                    self.messages.put(line[len(self.prefix):].strip())
+        finally:
+            self.messages.put(None)
+
+    def next_event(self, deadline):
+        event = self.messages.get(timeout=max(0, deadline - time.monotonic()))
+        if event is None:
+            self.messages.put(None)
+            raise RadioError("stream_closed", platform=self.platform)
+        if event.startswith("ERROR "):
+            raise RadioError(event[6:], platform=self.platform)
+        return event
+
+    def wait_ready(self, seconds):
+        deadline = time.monotonic() + seconds
+        while self.next_event(deadline) != "READY":
+            pass
+
+    def take_notes(self):
+        detail = "\n".join(self.notes[-5:])
+        self.notes.clear()
+        return detail
+
+    def exchange(self, frames, listen_ms, *, complete=None):
+        multiple = len(frames) > 1
+        if multiple and self.send_many is None:
+            raise ValueError("The radio stream accepts one frame at a time")
+        self.request += 1
+        request = f"{self.request}"
+        if frames:
+            self.last_send = time.monotonic()
+            if multiple:
+                self.send_many(self.request, frames, self.take_notes())
+            else:
+                self.send(self.request, frames[0], self.take_notes())
+        listen_seconds = listen_ms / 1000
+        # Allow the queued fragments to air before timing the response to the last one.
+        airtime_budget = 0.9 * len(frames) if multiple else 0
+        deadline = time.monotonic() + airtime_budget + listen_seconds
+        received = sent = 0
+        accepted = []
+        seen = set()
+        while time.monotonic() < deadline:
+            try:
+                event = self.next_event(deadline)
+            except Empty:
+                break
+            if event == f"TX {request}":
+                sent += 1
+                if multiple and sent == len(frames):
+                    deadline = time.monotonic() + listen_seconds
+            elif event.startswith(f"TX_ERROR {request} "):
+                raise RadioError(event.split(maxsplit=2)[2], sent, platform=self.platform)
+            elif event.startswith("RX "):
+                received += 1
+                body = event.split()[-1]
+                if body in seen:
+                    continue
+                seen.add(body)
+                frame = authenticated_lamp_frame(body, self.pairing)
+                if frame is None:
+                    continue
+                accepted.append((time.monotonic_ns() // 1000, "light", frame))
+                if complete is not None and complete(accepted) is not None:
+                    return max(1, sent), received, accepted
+        if frames and not sent:
+            raise RadioError("radio_timeout", platform=self.platform)
+        return sent, received, accepted
+
+    def close(self):
+        try:
+            self.process.wait(timeout=0.6)
+        except subprocess.TimeoutExpired:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=2)
+        self.reader.join(timeout=1)
+        self.process.stdout.close()
+
+
+@contextmanager
+def android_read_stream(serial, mac, pairing, wide_scan, *, require_batch=False):
+    token = secrets.token_hex(8)
+    address = ":".join(f"{value:02X}" for value in mac)
+    command = ["adb"] + (["-s", serial] if serial else [])
+    process = subprocess.Popen(command + ["logcat", "-T", "1", "-v", "raw", "-s", f"{LOG_TAG}:I", "*:S"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               text=True, encoding="utf-8", errors="replace")
+
+    def broadcast(mode, *extra, detail=""):
+        args = ["shell", "am", "broadcast", "--receiver-foreground", "-a", PACKAGE + ".STREAM",
+                "-n", PACKAGE + "/.UsbReceiver", "--es", "token", token, "--es", "mode", mode, *extra]
+        if detail:
+            encoded = urlsafe_b64encode(detail.encode("utf-8")).decode("ascii").rstrip("=")
+            args.extend(["--es", "detail", encoded])
+        return adb(serial, *args, timeout=6)
+
+    def send_many(request, frames, detail):
+        wire = ",".join(frame.hex() for frame in frames)
+        broadcast("send", "--ei", "request", str(request), "--es", "wire", wire, detail=detail)
+
+    def send(request, frame, detail):
+        send_many(request, (frame,), detail)
+
+    stream = ReadStream(process, send, pairing, platform="Android", prefix=token + " ")
+    try:
+        result = broadcast("open", "--es", "mac", address, "--ez", "wide_scan", str(wide_scan).lower())
+        if "SecurityException" in result or "Permission Denial" in result:
+            raise ValueError("Android did not authorize the ADB fast read command")
+        if 'data="keloray_stream_batch"' in result:
+            stream.send_many = send_many
+        if not require_batch or stream.send_many is not None:
+            try:
+                stream.wait_ready(2.5)
+            except Empty:
+                pass
+            else:
+                yield stream
+                return
+    finally:
+        try:
+            broadcast("stop", detail=stream.take_notes())
+        except (OSError, subprocess.SubprocessError):
+            pass
+        stream.close()
+    print("手机 Demo 未提供本操作所需的连续收发，使用兼容模式。", flush=True)
+    yield None
 
 
 def hci_replies(serial, path, mac, sent_frames, pairing, source, listen_ms):
@@ -307,6 +466,11 @@ def display_bitmap(reply):
     return capacity, occupied
 
 
+def bitmap_summary(capacity, occupied):
+    slots = "、".join(map(str, occupied))
+    return f"共 {capacity} 槽，已占用 {len(occupied)} 槽" + (f"（{slots}）" if slots else "")
+
+
 def display_timer(reply):
     print(f"Authenticated slot {reply[3]} reply:", reply[3:].hex(" "))
     try:
@@ -316,6 +480,12 @@ def display_timer(reply):
     print(item.when, "/".join(DAYS[day] for day in item.weekdays), describe_actions(item.action_data))
 
 
+def weekday_label(days):
+    if len(days) == 7:
+        return "每天"
+    return "、".join("周" + "一二三四五六日"[i] for i in days) or "未指定星期"
+
+
 def phone_timer(raw):
     if len(raw) >= 6 and not any(raw[1:]):
         return f"槽位 {raw[0]} 为空"
@@ -323,9 +493,50 @@ def phone_timer(raw):
         item = WeeklyTimer.unpack(raw)
     except ValueError:
         return "暂时无法解析槽位记录"
-    days = "每天" if len(item.weekdays) == 7 else "、".join("周" + "一二三四五六日"[i] for i in item.weekdays)
     actions = describe_actions(item.action_data, chinese=True) if item.action_command == WRITE_TAG else "动作未识别"
-    return f"槽位 {item.slot}，{days or '未指定星期'} {item.when}，{actions or '无已识别动作'}"
+    return f"槽位 {item.slot}，{weekday_label(item.weekdays)} {item.when}，{actions or '无已识别动作'}"
+
+
+def print_result(title, *lines):
+    print("\n".join(("", title, *lines)), flush=True)
+
+
+def status_result_lines(reply):
+    return [label for _, label in describe_action_fields(reply[2:], chinese=True)] or ["无可解析的状态字段"]
+
+
+def timer_row(reply):
+    raw = reply[3:]
+    slot = str(raw[0])
+    if len(raw) >= 6 and not any(raw[1:]):
+        return slot, "—", "—", "空槽", "—"
+    try:
+        timer = WeeklyTimer.unpack(raw)
+    except ValueError:
+        return slot, "—", "—", "记录格式未识别", "—"
+
+    if timer.action_command == WRITE_TAG:
+        fields = list(describe_action_fields(timer.action_data, chinese=True))
+        actions = "，".join(label for tag, label in fields if tag != 0x41)
+        fade = "，".join(label.removeprefix("渐变").strip() for tag, label in fields if tag == 0x41)
+    else:
+        actions, fade = "动作未识别", ""
+    when = timer.when.isoformat(timespec="seconds" if timer.when.second else "minutes")
+    return slot, when, weekday_label(timer.weekdays), actions or "—", fade or "—"
+
+
+def timer_table(rows):
+    header = ("槽位", "时间", "重复", "动作", "渐变")
+
+    def width(value):
+        return sum(2 if east_asian_width(char) in "FW" else 1 for char in value)
+
+    widths = [max(map(width, column)) for column in zip(header, *rows)]
+
+    def line(cells):
+        return "  ".join(value + " " * (size - width(value)) for value, size in zip(cells, widths)).rstrip()
+
+    return [line(header), "  ".join("-" * size for size in widths), *(line(row) for row in rows)]
 
 
 def phone_request(operation, data):
@@ -360,8 +571,7 @@ def phone_reply(data):
             capacity, occupied = slots_from_reply(data)
         except ValueError:
             return "定时位图不完整"
-        slots = "、".join(map(str, occupied))
-        return f"共 {capacity} 槽，已占用 {len(occupied)} 槽" + (f"（{slots}）" if slots else "")
+        return bitmap_summary(capacity, occupied)
     if data[2] == STATUS:
         return phone_timer(data[3:])
     if data[2] == RESULT and len(data) >= 4:
@@ -382,7 +592,7 @@ class LampLink:
     def note(self, stage, attempt=0, limit=0, *, detail=""):
         pass
 
-    def exchange(self, frames, listen_ms):
+    def exchange(self, frames, listen_ms, *, complete=None):
         raise NotImplementedError
 
     def recover(self, frames, source, listen_ms):
@@ -410,14 +620,14 @@ class LampLink:
                   flush=True)
 
             def matched(frames):
-                events = access_samples(frames)
+                events = access_samples(event for event in frames if event[2].destination == source)
                 if match is not None:
                     events = (event for event in events if match(event[3]))
                 return find_reply(operation, slot, session, events)
 
             radio_error = None
             try:
-                sent, received, radio_frames = self.exchange(frames, listen_ms)
+                sent, received, radio_frames = self.exchange(frames, listen_ms, complete=matched)
             except RadioError as error:
                 if not error.retryable:
                     raise
@@ -426,7 +636,7 @@ class LampLink:
                 radio_frames = []
             else:
                 radio_counts(sent, received, radio_frames)
-            reply = matched(event for event in radio_frames if event[2].destination == source)
+            reply = matched(radio_frames)
             if reply is not None:
                 self.note("AUTH_OK", detail=phone_reply(reply))
                 return reply
@@ -452,10 +662,46 @@ class LampLink:
 
 
 class Link(LampLink):
+    def __init__(self, args, mac, pairing, stream=None):
+        super().__init__(args, mac, pairing)
+        self.stream = stream
+        self._stream_stack = None
+
+    @contextmanager
+    def fast_requests(self, *, require_batch=False):
+        with ExitStack() as stack:
+            self._stream_stack = stack
+            self._require_batch = require_batch
+            try:
+                self._open_stream()
+                yield self
+            finally:
+                self.stream = None
+                self._stream_stack = None
+
+    def _open_stream(self):
+        self.stream = self._stream_stack.enter_context(android_read_stream(
+            self.args.serial, self.mac, self.pairing, self.args.wide_scan, require_batch=self._require_batch,
+        ))
+
     def note(self, stage, attempt=0, limit=0, *, detail=""):
+        if self.stream is not None:
+            labels = {"START": f"第 {attempt}/{limit} 次尝试", "AUTH_OK": "已认证灯具回包",
+                      "HCI_OK": "已从 HCI 日志认证灯具回包", "RETRY": "等待后自动重试",
+                      "TIMEOUT": "未收到可确认的灯具回包", "OBSERVED": "监听到已认证广播",
+                      "VERIFY": "回包未确认", "VERIFIED": "读回核对成功"}
+            if stage in labels:
+                self.stream.notes.append(" · ".join(filter(None, (labels[stage], detail))))
+            return
         phone_note(self.args.serial, stage, attempt, limit, detail=detail)
 
-    def exchange(self, frames, listen_ms):
+    def exchange(self, frames, listen_ms, *, complete=None):
+        # The phone closes an idle scan after 20 seconds. Renew it if a user took time to confirm an overwrite.
+        if self.stream is not None and self._stream_stack is not None and time.monotonic() - self.stream.last_send >= 15:
+            self._stream_stack.close()
+            self._open_stream()
+        if self.stream is not None:
+            return self.stream.exchange(frames, listen_ms, complete=complete)
         events = collect_radio(self.args.serial, self.mac, frames, listen_ms, self.args.wide_scan)
         return unpack_events(events, self.pairing)
 
@@ -496,18 +742,22 @@ def status_has_value(reply, expected):
 
 
 def list_timers(link):
-    _, occupied = display_bitmap(link.read("timers"))
+    capacity, occupied = display_bitmap(link.read("timers"))
+    rows = []
     failed = []
     for slot in occupied:
         try:
-            display_timer(link.read("read-slot", slot))
-        except ValueError as error:
+            rows.append(timer_row(link.read("read-slot", slot)))
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
             failed.append(slot)
+            rows.append((str(slot), "—", "—", "读取失败", "—"))
             print(f"Slot {slot} was listed as occupied, but could not be read: {error}")
+    lines = ([f"共 {capacity} 槽 · 已读回 {len(occupied) - len(failed)}/{len(occupied)} 个占用槽", *timer_table(rows)]
+             if rows else [bitmap_summary(capacity, occupied), "灯具暂无定时"])
     if failed:
-        print(f"Incomplete list. Device records not read: {failed}.")
-        return 2
-    return 0
+        lines.append("列表不完整，未读到槽位 " + "、".join(map(str, failed)))
+    print_result("定时列表", *lines)
+    return 2 if failed else 0
 
 
 def timer_record(args, slot):
@@ -526,6 +776,20 @@ def timer_record(args, slot):
     # Keep the tag order seen in the original app's fade-to-off timers.
     actions = fade + master + power if args.power == "off" and fade else power + master + fade
     return WeeklyTimer(slot, args.time, days, WRITE_TAG, actions)
+
+
+def confirm(question):
+    while True:
+        try:
+            answer = input(f"{question}[y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return False
+        if answer in ("", "n", "no"):
+            return False
+        if answer in ("y", "yes"):
+            return True
+        print("请输入 y 或 n。")
 
 
 def write_timer(link, args):
@@ -548,21 +812,16 @@ def write_timer(link, args):
             raise ValueError(f"槽位 {slot} 的内容与占用位图不一致，未发送写入")
         print(f"已有定时 · {phone_timer(original)}")
         print(f"拟写入 · {phone_timer(expected)}")
-        while True:
-            try:
-                answer = input(f"覆盖槽位 {slot}？[y/N] ").strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                answer = ""
-                print()
-            if answer in ("", "n", "no"):
-                print("已取消覆盖。")
-                return 1
-            if answer in ("y", "yes"):
-                break
-            print("请输入 y 或 n。")
+        force = getattr(args, "force", False)
+        if force:
+            print(f"已指定 --force，直接覆盖槽位 {slot}。")
+        elif not confirm(f"覆盖槽位 {slot}？"):
+            print_result("定时写入结果", f"已取消覆盖槽位 {slot}。")
+            return 1
         _, current = slots_from_reply(link.read("timers"))
         if slot not in current or link.read("read-slot", slot)[3:] != original:
-            raise ValueError(f"等待确认期间槽位 {slot} 已变化，未发送写入，请重新检查")
+            stage = "重新检查时" if force else "等待确认期间"
+            raise ValueError(f"{stage}槽位 {slot} 已变化，未发送写入，请重新检查")
     print(f"Device slot: {slot}. Expected record: {expected.hex()}", flush=True)
     for attempt in (1, 2):
         reply = link.request("timer-result", lambda session: set_request(timer, session))
@@ -577,6 +836,8 @@ def write_timer(link, args):
             link.note("VERIFIED", detail=f"已核对定时写入 · {phone_timer(verification[3:])}")
             print("Timer write verified by independent readback.")
             print(f"Saved in device slot {slot}. Use list-timers to see the lamp's stored records.")
+            print_result("定时写入结果", "写入成功，已从灯具读回核对。", *timer_table([timer_row(verification)]),
+                         f"核对记录（用于 --expect-record） {expected.hex()}")
             return 0
         if reply is not None or attempt == 2:
             raise ValueError("Readback differs from the proposed record")
@@ -591,11 +852,19 @@ def write_timer(link, args):
         print(f"槽位 {slot} {state}，再尝试写入一次。")
 
 
+def request_timer_delete(link, slot):
+    response = link.request("timer-result", lambda session: bytes([session, 0xC0 | TIMER_COMMAND, DELETE, slot]))
+    if response is not None and response[3] != 0:
+        raise ValueError(f"Delete rejected with lamp result 0x{response[3]:02X}")
+    return response
+
+
 def delete_timer(link, args):
     _, occupied = display_bitmap(link.read("timers"))
     if args.slot not in occupied:
         link.note("VERIFIED", detail=f"定时槽位 {args.slot} 原本为空")
         print(f"Slot {args.slot} is already empty.")
+        print_result("定时删除结果", f"槽位 {args.slot} 原本为空。")
         return 0
     original = link.read("read-slot", args.slot)
     if not any(original[4:]):
@@ -607,15 +876,14 @@ def delete_timer(link, args):
         if not record_matches(original, expected):
             raise ValueError("Current slot record differs from the expected record; no delete sent")
     for attempt in (1, 2):
-        response = link.request("timer-result", lambda session: bytes([session, 0xC0 | TIMER_COMMAND, DELETE, args.slot]))
-        if response is not None and response[3] != 0:
-            raise ValueError(f"Delete rejected with lamp result 0x{response[3]:02X}")
+        response = request_timer_delete(link, args.slot)
         if response is None:
             link.note("VERIFY", detail=f"核对定时槽位 {args.slot} 是否已删除")
-        _, after = display_bitmap(link.read("timers"))
+        capacity, after = display_bitmap(link.read("timers"))
         if args.slot not in after:
             link.note("VERIFIED", detail=f"已核对定时槽位 {args.slot} 删除成功")
             print(f"Deletion verified: slot {args.slot} is empty.")
+            print_result("定时删除结果", f"槽位 {args.slot} 已删除，读回确认为空。", bitmap_summary(capacity, after))
             return 0
         if response is not None or attempt == 2:
             raise ValueError(f"Slot {args.slot} still appears occupied after delete")
@@ -623,6 +891,44 @@ def delete_timer(link, args):
             raise ValueError("Slot contents changed; no second delete sent")
         link.note("RETRY", detail=f"槽位 {args.slot} 仍是原记录，再尝试删除一次")
         print("The same record remains after a missed acknowledgement; retrying the delete once.")
+
+
+def clear_timers(link, args):
+    capacity, occupied = display_bitmap(link.read("timers"))
+    if not occupied:
+        print_result("清空定时结果", "读回确认所有定时槽已为空。", bitmap_summary(capacity, occupied))
+        return 0
+
+    print(bitmap_summary(capacity, occupied))
+    if not args.force and not confirm(f"清空这盏灯的全部 {len(occupied)} 个定时？"):
+        print_result("清空定时结果", "已取消清空。")
+        return 1
+
+    _, current = slots_from_reply(link.read("timers"))
+    if current and current != occupied:
+        print_result("清空定时结果", "占用槽位已变化，未发送删除，请重新运行命令。")
+        return 2
+
+    issues = {}
+    for slot in current:
+        try:
+            if request_timer_delete(link, slot) is None:
+                issues[slot] = "未收到删除确认"
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            issues[slot] = str(error)
+
+    try:
+        capacity, remaining = display_bitmap(link.read("timers"))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        print_result("清空定时结果", f"无法读回最终位图，未能确认全空。{error}")
+        return 2
+
+    if remaining:
+        details = [f"槽位 {slot} · {issues[slot]}" for slot in remaining if slot in issues]
+        print_result("清空定时结果", "灯具仍有占用槽位。", bitmap_summary(capacity, remaining), *details)
+        return 2
+    print_result("清空定时结果", "读回确认所有定时槽已为空。", bitmap_summary(capacity, remaining))
+    return 0
 
 
 def add_lamp_commands(modes, *, default_status_tag=None):
@@ -637,6 +943,7 @@ def add_lamp_commands(modes, *, default_status_tag=None):
     write = modes.add_parser("write-slot", help="write a timer, asking before overwriting an occupied slot")
     write.add_argument("--slot", type=int, choices=range(40), metavar="SLOT",
                        help="select a slot explicitly; otherwise use the highest empty slot")
+    write.add_argument("--force", action="store_true", help="overwrite an occupied --slot without prompting")
     write.add_argument("--time", type=wall_time.fromisoformat, required=True)
     write.add_argument("--days", nargs="+", choices=DAYS, required=True)
     write.add_argument("--channels", type=int, nargs=4, metavar="PERCENT")
@@ -646,6 +953,8 @@ def add_lamp_commands(modes, *, default_status_tag=None):
     delete = modes.add_parser("delete-slot", help="delete a timer and verify its bitmap entry is clear")
     delete.add_argument("slot", type=int, choices=range(40), metavar="SLOT")
     delete.add_argument("--expect-record", help="only delete if the stored record matches these hex bytes")
+    clear = modes.add_parser("clear-timers", help="delete all timers and verify that the lamp bitmap is empty")
+    clear.add_argument("--force", action="store_true", help="clear all occupied timer slots without prompting")
     power = modes.add_parser("power", help="turn the paired light on or off")
     power.add_argument("value", choices=("on", "off"))
     master = modes.add_parser("master", help="set overall brightness in percent")
@@ -674,6 +983,7 @@ def run_lamp_command(link, args):
             link.note("OBSERVED", detail=summary)
         for _, _, _, data in decoded[:4]:
             print(data.hex(" "))
+        print_result("监听结果", f"收到 {len(decoded)} 条通过认证的灯具报文。", *list(summaries)[:4])
         return 0 if decoded else 2
     if args.operation == "write-slot":
         return write_timer(link, args)
@@ -681,6 +991,8 @@ def run_lamp_command(link, args):
         return list_timers(link)
     if args.operation == "delete-slot":
         return delete_timer(link, args)
+    if args.operation == "clear-timers":
+        return clear_timers(link, args)
     if args.operation in ("power", "master", "channels"):
         if args.operation == "power":
             action = bytes([0x10, int(args.value == "on")])
@@ -694,15 +1006,20 @@ def run_lamp_command(link, args):
             raise ValueError("The lamp did not return the requested control value")
         print("Authenticated control response:", reply[2:].hex(" "))
         print(describe_actions(reply[2:]))
+        print_result("控制结果", *status_result_lines(reply))
         return 0
     if args.operation == "status":
         reply = read_status(link, args.tag)
         print("Authenticated lamp status:", reply[2:].hex(" "))
         print(describe_actions(reply[2:]))
+        print_result("灯具状态", *status_result_lines(reply))
     elif args.operation == "timers":
-        display_bitmap(link.read("timers"))
+        capacity, occupied = display_bitmap(link.read("timers"))
+        print_result("定时位图", bitmap_summary(capacity, occupied))
     else:
-        display_timer(link.read("read-slot", args.slot))
+        reply = link.read("read-slot", args.slot)
+        display_timer(reply)
+        print_result("定时槽位", *timer_table([timer_row(reply)]))
     return 0
 
 
@@ -729,7 +1046,11 @@ def main():
         pairing = read_pairing(args.serial, mac)
         if args.operation == "setup-standalone":
             return setup_standalone(args.serial, mac, pairing)
-        return run_lamp_command(Link(args, mac, pairing), args)
+        link = Link(args, mac, pairing)
+        if args.operation in READ_OPERATIONS or args.operation in WRITE_OPERATIONS:
+            with link.fast_requests(require_batch=args.operation in WRITE_OPERATIONS):
+                return run_lamp_command(link, args)
+        return run_lamp_command(link, args)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Demo error: {error}\n")
 

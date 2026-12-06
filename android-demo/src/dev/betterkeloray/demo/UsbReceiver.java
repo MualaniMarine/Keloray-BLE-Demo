@@ -23,6 +23,7 @@ import java.util.Locale;
 
 public final class UsbReceiver extends BroadcastReceiver {
     private static final String ACTION = "dev.betterkeloray.demo.RUN";
+    private static final String STREAM = "dev.betterkeloray.demo.STREAM";
     private static final String NOTE = "dev.betterkeloray.demo.NOTE";
     private static final String TAG = "BetterKelorayBle";
     private static Session active;
@@ -49,10 +50,16 @@ public final class UsbReceiver extends BroadcastReceiver {
             provision(context, intent);
             return;
         }
-        if (!ACTION.equals(intent.getAction())) return;
+        boolean streaming = STREAM.equals(intent.getAction());
+        if (!streaming && !ACTION.equals(intent.getAction())) return;
         String token = intent.getStringExtra("token");
-        String address = intent.getStringExtra("mac");
         if (token == null || !token.matches("[0-9a-f]{16}")) return;
+        String mode = intent.getStringExtra("mode");
+        if (streaming && !"open".equals(mode)) {
+            streamCommand(intent, token, mode);
+            return;
+        }
+        String address = intent.getStringExtra("mac");
         if (address == null || !BluetoothAdapter.checkBluetoothAddress(address)) {
             emit(token, "ERROR invalid_destination");
             return;
@@ -75,7 +82,7 @@ public final class UsbReceiver extends BroadcastReceiver {
         }
         String wire = intent.getStringExtra("wire");
         String[] frames = wire == null || wire.isEmpty() ? new String[0] : wire.split(",", -1);
-        if (frames.length > 4 || Arrays.stream(frames).anyMatch(frame -> !frame.matches("[0-9a-f]{52}"))) {
+        if (!validFrames(frames)) {
             emit(token, "ERROR invalid_frames");
             return;
         }
@@ -86,13 +93,40 @@ public final class UsbReceiver extends BroadcastReceiver {
         }
         BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
         BluetoothLeAdvertiser advertiser = adapter.getBluetoothLeAdvertiser();
-        if (scanner == null || (frames.length != 0 && advertiser == null)) {
+        if (scanner == null || ((streaming || frames.length != 0) && advertiser == null)) {
             emit(token, "ERROR ble_scan_or_advertising_unavailable");
             return;
         }
         boolean wideScan = intent.getBooleanExtra("wide_scan", false);
-        active = new Session(goAsync(), token, address, frames, listenMs, wideScan, scanner, advertiser);
+        active = new Session(streaming ? null : goAsync(), token, address, frames, listenMs, wideScan, scanner, advertiser);
+        if (streaming) setResultData("keloray_stream_batch");
         active.start();
+    }
+
+    private static boolean validFrames(String[] frames) {
+        return frames.length <= 4 && Arrays.stream(frames).allMatch(frame -> frame.matches("[0-9a-f]{52}"));
+    }
+
+    private static void streamCommand(Intent intent, String token, String mode) {
+        Session session = active;
+        if (session == null || !session.streaming || !session.token.equals(token)) {
+            emit(token, "ERROR stream_not_open");
+            return;
+        }
+        String detail = noteDetail(intent);
+        if (!detail.isEmpty()) for (String line : detail.split("\n")) DemoLog.post(line);
+        if ("stop".equals(mode)) {
+            session.end("DONE " + session.sent);
+            return;
+        }
+        int request = intent.getIntExtra("request", -1);
+        String wire = intent.getStringExtra("wire");
+        String[] frames = wire == null ? new String[0] : wire.split(",", -1);
+        if (!"send".equals(mode) || request < 0 || frames.length == 0 || !validFrames(frames)) {
+            emit(token, "ERROR invalid_stream_command");
+            return;
+        }
+        session.sendStream(frames, request);
     }
 
     private void provision(Context context, Intent intent) {
@@ -147,6 +181,7 @@ public final class UsbReceiver extends BroadcastReceiver {
     private static final class Session {
         private final Handler handler = new Handler(Looper.getMainLooper());
         private final PendingResult pending;
+        private final boolean streaming;
         private final String token;
         private final String address;
         private final String[] frames;
@@ -159,6 +194,8 @@ public final class UsbReceiver extends BroadcastReceiver {
         private int scanReports;
         private int targetReports;
         private boolean finished;
+        private final Runnable streamIdle = () -> end("ERROR radio_timeout");
+        private final Object streamTransmit = new Object();
         private final ScanCallback incoming = new ScanCallback() {
             @Override
             public void onScanResult(int callbackType, ScanResult result) {
@@ -186,6 +223,7 @@ public final class UsbReceiver extends BroadcastReceiver {
         Session(PendingResult pending, String token, String address, String[] frames, int listenMs, boolean wideScan,
                 BluetoothLeScanner scanner, BluetoothLeAdvertiser advertiser) {
             this.pending = pending;
+            this.streaming = pending == null;
             this.token = token;
             this.address = address;
             this.frames = frames;
@@ -198,6 +236,11 @@ public final class UsbReceiver extends BroadcastReceiver {
         void start() {
             try {
                 scanner.startScan(BleRadio.filters(address, wideScan), BleRadio.scanSettings(), incoming);
+                if (streaming) {
+                    handler.postDelayed(() -> emit(token, "READY"), 120);
+                    handler.postDelayed(streamIdle, 20000);
+                    return;
+                }
                 emit(token, "READY");
                 handler.postDelayed(() -> end("ERROR radio_timeout"), 9000);
                 handler.postDelayed(this::sendNext, 120);
@@ -206,15 +249,59 @@ public final class UsbReceiver extends BroadcastReceiver {
             }
         }
 
+        void sendStream(String[] packets, int request) {
+            handler.removeCallbacks(streamIdle);
+            handler.postDelayed(streamIdle, 20000);
+            handler.removeCallbacksAndMessages(streamTransmit);
+            boolean wasBroadcasting = advertisement != null;
+            stopAdvertisement();
+            if (wasBroadcasting) handler.postDelayed(() -> broadcastStream(packets, request, 0), streamTransmit, 60);
+            else broadcastStream(packets, request, 0);
+        }
+
+        private void broadcastStream(String[] packets, int request, int index) {
+            if (finished) return;
+            advertisement = new AdvertiseCallback() {
+                @Override
+                public void onStartSuccess(AdvertiseSettings settings) {
+                    if (finished || advertisement != this) return;
+                    sent++;
+                    emit(token, "TX " + request);
+                    handler.postDelayed(() -> {
+                        if (finished || advertisement != this) return;
+                        stopAdvertisement();
+                        if (index + 1 < packets.length) {
+                            handler.postDelayed(() -> broadcastStream(packets, request, index + 1), streamTransmit, 60);
+                        }
+                    }, streamTransmit, BleRadio.AIRTIME_MS);
+                }
+
+                @Override
+                public void onStartFailure(int errorCode) {
+                    if (finished || advertisement != this) return;
+                    emit(token, "TX_ERROR " + request + " advertise_" + errorCode);
+                }
+            };
+            try {
+                startAdvertisement(packets[index]);
+            } catch (RuntimeException failure) {
+                emit(token, "TX_ERROR " + request + " advertise_start_" + failure.getClass().getSimpleName());
+            }
+        }
+
+        private void startAdvertisement(String frame) {
+            byte[] data = new byte[26];
+            for (int i = 0; i < data.length; i++) {
+                data[i] = (byte) Integer.parseInt(frame.substring(2 * i, 2 * i + 2), 16);
+            }
+            advertiser.startAdvertising(BleRadio.advertiseSettings(), BleRadio.advert(data), advertisement);
+        }
+
         void sendNext() {
             if (finished) return;
             if (sent == frames.length) {
                 handler.postDelayed(() -> end("DONE " + sent), listenMs);
                 return;
-            }
-            byte[] data = new byte[26];
-            for (int i = 0; i < data.length; i++) {
-                data[i] = (byte) Integer.parseInt(frames[sent].substring(2 * i, 2 * i + 2), 16);
             }
             advertisement = new AdvertiseCallback() {
                 @Override
@@ -233,7 +320,7 @@ public final class UsbReceiver extends BroadcastReceiver {
                 }
             };
             try {
-                advertiser.startAdvertising(BleRadio.advertiseSettings(), BleRadio.advert(data), advertisement);
+                startAdvertisement(frames[sent]);
             } catch (RuntimeException failure) {
                 end("ERROR advertise_start_" + failure.getClass().getSimpleName());
             }
@@ -264,7 +351,7 @@ public final class UsbReceiver extends BroadcastReceiver {
                 emit(token, "SCAN " + scanReports);
                 DemoLog.post("扫描结束：" + scanReports + " 条回调，目标广播候选 " + targetReports + " 条");
                 emit(token, result);
-                pending.finish();
+                if (pending != null) pending.finish();
             }
         }
     }

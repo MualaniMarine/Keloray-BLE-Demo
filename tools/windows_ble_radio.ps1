@@ -1,5 +1,5 @@
 
-param([string] $Mac, [Alias('Frame')][string] $Frames, [int] $ListenMs = 3150)
+param([string] $Mac, [Alias('Frame')][string] $Frames, [int] $ListenMs = 3150, [switch] $Stream)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -15,6 +15,41 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Threading;
+
+public sealed class KeloWinPulse {
+    private readonly object gate = new object();
+    private Timer timer;
+    private object active;
+    private MethodInfo stop;
+
+    public void Arm(object publisher, Type publisherType) {
+        lock (gate) {
+            active = publisher;
+            stop = publisherType.GetMethod("Stop");
+            timer = new Timer(Expire, publisher, 550, Timeout.Infinite);
+        }
+    }
+
+    private void Expire(object publisher) {
+        lock (gate) {
+            if (!ReferenceEquals(publisher, active)) return;
+            try { StopCurrent(); }
+            catch (TargetInvocationException) { }
+        }
+    }
+
+    public void Stop() { lock (gate) { StopCurrent(); } }
+
+    private void StopCurrent() {
+        if (timer == null) return;
+        timer.Dispose();
+        timer = null;
+        object publisher = active;
+        active = null;
+        stop.Invoke(publisher, null);
+    }
+}
 
 public sealed class KeloWinScan {
     private readonly List<string> frames = new List<string>();
@@ -24,6 +59,7 @@ public sealed class KeloWinScan {
     private PropertyInfo address, advertisement, manufacturers, count, item, data, company;
     private MethodInfo toArray;
     public int Reports, Target, Invalid, LastRssi;
+    public bool Live;
     private PropertyInfo signal;
     public void Attach(object watcher, Type watcherType, Type advType, Type manufacturerType, Type bufferType, ulong target) {
         mac = target;
@@ -65,7 +101,9 @@ public sealed class KeloWinScan {
                     encoded[0]=(byte)id;
                     encoded[1]=(byte)(id>>8);
                     Array.Copy(value,0,encoded,2,value.Length);
-                    frames.Add(BitConverter.ToString(encoded).Replace("-",""));
+                    string hex = BitConverter.ToString(encoded).Replace("-", "");
+                    if (Live) Console.WriteLine("RX {0} {1}", LastRssi, hex);
+                    else frames.Add(hex);
                 }
             } catch { Invalid++; }
         }
@@ -85,28 +123,83 @@ if ($Frames) { $queued = $Frames -split ',' }
 $txMs = if ($queued.Count -gt 1) { 650 } else { 950 }
 $property=$advType.GetProperty('DataSections')
 $adder=$property.PropertyType.GetInterfaces() | ForEach-Object {$_.GetMethod('Add')} | Where-Object { $_ } | Select-Object -First 1
+
+function New-KeloPublisher([string] $frame) {
+    if ($frame -notmatch '^[0-9a-f]{52}$') { throw 'Expected a 26-byte encrypted frame' }
+    [byte[]] $wire=for($i=0;$i -lt $frame.Length;$i+=2){[Convert]::ToByte($frame.Substring($i,2),16)}
+    $publisher = New-Object $pubType.FullName
+    $section = New-Object $sectionType.FullName
+    $section.DataType = [byte]255
+    $section.Data = [System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($wire)
+    $records = $property.GetValue($publisher.Advertisement,$null)
+    $arguments = New-Object 'object[]' 1
+    $arguments.SetValue($section.PSObject.BaseObject,0)
+    $adder.Invoke($records.PSObject.BaseObject,$arguments) | Out-Null
+    return $publisher
+}
+
+function Start-KeloPublisher($publisher) {
+    $publisher.Start()
+    $start = [Diagnostics.Stopwatch]::StartNew()
+    while ([string]$publisher.Status -in @('Created','Waiting') -and $start.ElapsedMilliseconds -lt 800) {
+        Start-Sleep -Milliseconds 25
+    }
+    if ([string]$publisher.Status -ne 'Started') { throw "BLE publisher status: $($publisher.Status)" }
+}
+
+if ($Stream) {
+    $scan.Live = $true
+    $publisher = $null
+    $pulse = New-Object KeloWinPulse
+    try {
+        $watch.Start()
+        Start-Sleep -Milliseconds 500
+        if ([string]$watch.Status -ne 'Started') { throw "BLE watcher status: $($watch.Status)" }
+        [Console]::WriteLine('READY')
+        while ($null -ne ($line = [Console]::ReadLine())) {
+            if ($line -eq 'STOP') { break }
+            if ($line -notmatch '^SEND ([0-9]+) ([0-9a-f]{52})$') { throw 'Invalid streaming radio command' }
+            $request = $Matches[1]
+            $frame = $Matches[2]
+            if ($publisher) {
+                $pulse.Stop()
+                if ([string]$publisher.Status -in @('Created','Waiting','Started')) { $publisher.Stop() }
+                $stop = [Diagnostics.Stopwatch]::StartNew()
+                while ([string]$publisher.Status -in @('Started','Stopping') -and $stop.ElapsedMilliseconds -lt 150) {
+                    Start-Sleep -Milliseconds 15
+                }
+                $publisher = $null
+            }
+            try {
+                if ([string]$watch.Status -ne 'Started') { throw "BLE watcher status: $($watch.Status)" }
+                $publisher = New-KeloPublisher $frame
+                Start-KeloPublisher $publisher
+                $pulse.Arm($publisher.PSObject.BaseObject, $pubType)
+                [Console]::WriteLine("TX $request")
+            } catch {
+                [Console]::WriteLine("TX_ERROR $request radio_timeout")
+            }
+        }
+    } finally {
+        try {
+            $pulse.Stop()
+            if ($publisher -and [string]$publisher.Status -in @('Created','Waiting','Started')) { $publisher.Stop() }
+        } finally {
+            $watch.Stop()
+            $scan.Detach($watch.PSObject.BaseObject)
+        }
+    }
+    return
+}
+
 try {
     $watch.Start()
     Start-Sleep -Milliseconds 500
     foreach ($frame in $queued) {
         $publisher=$null
         try {
-            if($frame -notmatch '^[0-9a-f]{52}$'){throw 'Expected a 26-byte encrypted frame'}
-            [byte[]] $wire=for($i=0;$i -lt $frame.Length;$i+=2){[Convert]::ToByte($frame.Substring($i,2),16)}
-            $publisher=New-Object $pubType.FullName
-            $section=New-Object $sectionType.FullName
-            $section.DataType=[byte]255
-            $section.Data=[System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($wire)
-            $records=$property.GetValue($publisher.Advertisement,$null)
-            $arguments=New-Object 'object[]' 1
-            $arguments.SetValue($section.PSObject.BaseObject,0)
-            $adder.Invoke($records.PSObject.BaseObject,$arguments)|Out-Null
-            $publisher.Start()
-            $start = [Diagnostics.Stopwatch]::StartNew()
-            while ([string]$publisher.Status -in @('Created','Waiting') -and $start.ElapsedMilliseconds -lt 800) {
-                Start-Sleep -Milliseconds 25
-            }
-            if ([string]$publisher.Status -ne 'Started') { throw "BLE publisher status: $($publisher.Status)" }
+            $publisher = New-KeloPublisher $frame
+            Start-KeloPublisher $publisher
             $publishers += 'Started'
             Start-Sleep -Milliseconds $txMs
         } catch {

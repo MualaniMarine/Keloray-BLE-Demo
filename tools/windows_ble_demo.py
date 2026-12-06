@@ -1,21 +1,22 @@
 """Read and control an enrolled Keloray lamp over Windows BLE using a Demo backup."""
 
 import argparse
+from contextlib import contextmanager
 import getpass
 import hashlib
 import json
 import os
 from pathlib import Path
+from queue import Empty
 import subprocess
 import sys
-import getpass
 
 from Crypto.Cipher import AES
 
 from decode_keloray_hci import Pairing
 from usb_ble_demo import (
-    DEFAULT_STATE as USB_STATE, LampLink, RadioError, add_lamp_commands, phone_reply,
-    read_status, run_lamp_command, unpack_events,
+    DEFAULT_STATE as USB_STATE, READ_OPERATIONS, LampLink, RadioError, ReadStream, add_lamp_commands, bitmap_summary,
+    print_result, read_status, run_lamp_command, slots_from_reply, status_result_lines, unpack_events,
 )
 
 
@@ -52,10 +53,14 @@ def read_backup(path, password):
     return mac, Pairing(profile[16:32], profile[32:48], owner, lamp, iv, network, fingerprint, frozenset(reserved))
 
 
-def exchange(mac, frames, listen_ms):
+def radio_command(mac):
     powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    command = [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-               "-File", str(RADIO), "-Mac", mac.hex(), "-ListenMs", str(listen_ms)]
+    return [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(RADIO), "-Mac", mac.hex()]
+
+
+def exchange(mac, frames, listen_ms):
+    command = radio_command(mac) + ["-ListenMs", str(listen_ms)]
     if frames:
         command.extend(["-Frames", ",".join(frame.hex() for frame in frames)])
     process = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25)
@@ -64,8 +69,39 @@ def exchange(mac, frames, listen_ms):
     return json.loads(process.stdout.strip())
 
 
+@contextmanager
+def windows_read_stream(mac, pairing):
+    process = subprocess.Popen(radio_command(mac) + ["-Stream"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+
+    def send(request, frame, detail):
+        process.stdin.write(f"SEND {request} {frame.hex()}\n")
+        process.stdin.flush()
+
+    stream = ReadStream(process, send, pairing, platform="Windows")
+    try:
+        try:
+            stream.wait_ready(8)
+        except Empty as error:
+            raise ValueError("Windows 连续蓝牙扫描未能启动") from error
+        yield stream
+    finally:
+        try:
+            process.stdin.write("STOP\n")
+            process.stdin.close()
+        except OSError:
+            pass
+        stream.close()
+
+
 class WindowsLink(LampLink):
-    def exchange(self, frames, listen_ms):
+    def __init__(self, args, mac, pairing, stream=None):
+        super().__init__(args, mac, pairing)
+        self.stream = stream
+
+    def exchange(self, frames, listen_ms, *, complete=None):
+        if self.stream is not None:
+            return self.stream.exchange(frames, listen_ms, complete=complete)
         result = exchange(self.mac, frames, listen_ms)
         sent = result["publishers"].count("Started")
         print(f"Windows scan callbacks: {result['reports']}.")
@@ -77,6 +113,22 @@ class WindowsLink(LampLink):
             print(f"Windows 仅发出 {sent}/{len(frames)} 帧。{result['publisherError']}", file=sys.stderr)
         events = [f"DONE {sent}"] + [f"RX 0 {frame}" for frame in result["samples"]]
         return unpack_events(events, self.pairing)
+
+
+def probe(link):
+    lines = []
+    failed = False
+    for label, read in (
+        ("总亮度", lambda: status_result_lines(read_status(link, "master"))),
+        ("定时位图", lambda: [bitmap_summary(*slots_from_reply(link.read("timers")))]),
+    ):
+        try:
+            lines.extend(read())
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            failed = True
+            lines.append(f"{label}读取失败 · {error}")
+    print_result("查询结果", *lines)
+    return 1 if failed else 0
 
 
 def main():
@@ -100,19 +152,15 @@ def main():
             password = getpass.getpass("备份密码：") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\r\n")
         mac, pairing = read_backup(args.backup, password)
         del password
-        link = WindowsLink(args, mac, pairing)
-        if args.operation in (None, "probe"):
-            print(phone_reply(read_status(link, "master")), flush=True)
-            print(phone_reply(link.read("timers")), flush=True)
-        elif args.operation == "status":
-            print(phone_reply(read_status(link, args.tag)), flush=True)
-        elif args.operation == "timers":
-            print(phone_reply(link.read("timers")), flush=True)
-        else:
-            return run_lamp_command(link, args)
+        if args.operation in READ_OPERATIONS or args.operation in (None, "probe"):
+            with windows_read_stream(mac, pairing) as stream:
+                link = WindowsLink(args, mac, pairing, stream)
+                if args.operation in (None, "probe"):
+                    return probe(link)
+                return run_lamp_command(link, args)
+        return run_lamp_command(WindowsLink(args, mac, pairing), args)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")
-    return 0
 
 
 if __name__ == "__main__":
