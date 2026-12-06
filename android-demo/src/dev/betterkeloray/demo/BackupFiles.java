@@ -15,13 +15,18 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.function.Consumer;
 import javax.crypto.AEADBadTagException;
 
 final class BackupFiles {
     private static final int EXPORT = 20;
     private static final int RESTORE = 21;
+    private static final DateTimeFormatter EXPORT_TIMESTAMP =
+            DateTimeFormatter.ofPattern("uuuu-MM-dd_HH-mm-ss", Locale.ROOT);
     private final Activity activity;
     private char[] pendingPassword;
     private boolean working;
@@ -58,7 +63,10 @@ final class BackupFiles {
     private void launchPicker(int action) {
         Intent picker = new Intent(action == EXPORT ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType(action == EXPORT ? "application/octet-stream" : "*/*");
-        if (action == EXPORT) picker.putExtra(Intent.EXTRA_TITLE, "keloray-lamp.klr");
+        if (action == EXPORT) {
+            String timestamp = LocalDateTime.now().format(EXPORT_TIMESTAMP);
+            picker.putExtra(Intent.EXTRA_TITLE, "Keloray-Light-" + timestamp + ".klr");
+        }
         try {
             activity.startActivityForResult(picker, action);
         } catch (android.content.ActivityNotFoundException unavailable) {

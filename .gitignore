@@ -48,6 +48,7 @@ dist/
 *pairing*.json
 *credentials*.json
 *state*.json
+/Keloray-Light.local.md
 
 # IDE
 .idea/
