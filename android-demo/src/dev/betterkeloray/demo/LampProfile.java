@@ -139,11 +139,13 @@ final class LampProfile {
                 && Arrays.equals(transport, other.transport);
     }
 
-    int nextSequence() {
+    int reserveSequences(int count) {
         long lastIv = prefs.getLong(sequenceKey + "_iv", -1);
         int next = lastIv == iv ? prefs.getInt(sequenceKey, 1) : 1;
-        if (iv < lastIv || next < 1 || next > 0xfffff) throw new IllegalStateException("灯具配置需要更新");
-        if (!prefs.edit().putLong(sequenceKey + "_iv", iv).putInt(sequenceKey, next + 1).commit()) {
+        if (iv < lastIv || next < 1 || count < 1 || next > 0x100000 - count) {
+            throw new IllegalStateException("灯具配置需要更新");
+        }
+        if (!prefs.edit().putLong(sequenceKey + "_iv", iv).putInt(sequenceKey, next + count).commit()) {
             throw new IllegalStateException("无法保存蓝牙请求序号");
         }
         return next;

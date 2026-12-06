@@ -2,10 +2,12 @@ package dev.betterkeloray.demo;
 
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Predicate;
 import javax.crypto.Cipher;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -36,16 +38,87 @@ final class TimerProtocol {
     }
 
     byte[] query(int sequence, int slot) throws GeneralSecurityException {
-        int flags = (int) ((iv & 1) << 31) | (10 << 20) | sequence;
+        return frames(sequence, sequence, timerQuery(slot)).get(0);
+    }
+
+    static byte[] timerQuery(int slot) {
+        return slot < 0 ? new byte[]{(byte) 0xcd, GET_BITMAP} : new byte[]{(byte) 0xcd, GET, (byte) slot};
+    }
+
+    static Predicate<byte[]> timerReply(int slot) {
+        return body -> (body[1] & 63) == TIMER && (body[2] == 0
+                || (slot < 0 ? body[2] == STATUS_BITMAP : body[2] == STATUS && (body[3] & 255) == slot));
+    }
+
+    static boolean timerResult(byte[] body) {
+        return (body[1] & 63) == TIMER && body[2] == 0;
+    }
+
+    static boolean lightStatus(byte[] body) {
+        return (body[1] & 63) == 0x19;
+    }
+
+    static byte[] lightQuery(int tag) {
+        return new byte[]{(byte) 0xd5, (byte) tag};
+    }
+
+    static byte[] lightWrite(byte[] action) {
+        return prepend(new byte[]{(byte) 0xd6}, action);
+    }
+
+    static byte[] timerWrite(byte[] record) {
+        return prepend(new byte[]{(byte) 0xcd, 1}, record);
+    }
+
+    static byte[] timerDelete(int slot) {
+        return new byte[]{(byte) 0xcd, 5, (byte) slot};
+    }
+
+    private static byte[] prepend(byte[] prefix, byte[] value) {
+        byte[] joined = Arrays.copyOf(prefix, prefix.length + value.length);
+        System.arraycopy(value, 0, joined, prefix.length, value.length);
+        return joined;
+    }
+
+    static int frameCount(byte[] command) {
+        int length = command.length + 1;
+        return length <= 13 ? 1 : (length + 2 + 10) / 11;
+    }
+
+    List<byte[]> frames(int sequence, int session, byte[] command) throws GeneralSecurityException {
+        return frames(sequence, session, sequence, command);
+    }
+
+    List<byte[]> frames(int sequence, int session, int firstSequence, byte[] command) throws GeneralSecurityException {
+        byte[] access = prepend(new byte[]{(byte) (session & 127)}, command);
+        int count = frameCount(command);
+        List<byte[]> frames = new ArrayList<>(count);
+        if (count == 1) {
+            frames.add(seal(sequence, false, Arrays.copyOf(access, 13)));
+            return frames;
+        }
+        byte[] padded = Arrays.copyOf(access, count * 11);
+        int check = crc(padded, padded.length - 2);
+        padded[padded.length - 2] = (byte) (check >>> 8);
+        padded[padded.length - 1] = (byte) check;
+        for (int i = 0; i < count; i++) {
+            byte[] segment = new byte[13];
+            segment[0] = (byte) (((firstSequence & 31) << 2) | (i >>> 3));
+            segment[1] = (byte) ((i << 5) | (count - 1));
+            System.arraycopy(padded, i * 11, segment, 2, 11);
+            frames.add(seal(sequence + i, true, segment));
+        }
+        return frames;
+    }
+
+    private byte[] seal(int sequence, boolean segmented, byte[] payload) throws GeneralSecurityException {
+        int flags = (int) ((iv & 1) << 31) | (segmented ? 1 << 30 : 0) | (10 << 20) | sequence;
         byte[] header = new byte[]{(byte) (flags >>> 24), (byte) (flags >>> 16), (byte) (flags >>> 8),
                 (byte) flags, (byte) (source >>> 8), (byte) source};
         byte[] data = new byte[DATA_BYTES];
         data[0] = (byte) (lamp >>> 8);
         data[1] = (byte) lamp;
-        data[2] = (byte) (sequence & 127);
-        data[3] = (byte) (0xc0 | TIMER);
-        data[4] = (byte) (slot < 0 ? GET_BITMAP : GET);
-        if (slot >= 0) data[5] = (byte) slot;
+        System.arraycopy(payload, 0, data, 2, payload.length);
 
         byte[] nonce = nonce(header, iv);
         byte[] encrypted = xor(data, stream(nonce, 1));
@@ -80,23 +153,24 @@ final class TimerProtocol {
 
     final class Reply {
         private final int session;
-        private final int slot;
+        private final Predicate<byte[]> match;
         private final Segments[] groups = new Segments[32];
 
         Reply(int sequence, int slot) {
+            this(sequence, timerReply(slot));
+        }
+
+        Reply(int sequence, Predicate<byte[]> match) {
             session = sequence & 127;
-            this.slot = slot;
+            this.match = match;
         }
 
         byte[] accept(byte[] frame) throws GeneralSecurityException {
             byte[] data = open(frame);
             if (data == null) return null;
             byte[] body = (data[1] == 0) ? Arrays.copyOfRange(data, 2, data.length) : reassemble(data);
-            if (body == null || body.length < 4 || (body[0] & 255) != session || (body[1] & 63) != TIMER) return null;
-            if (body[2] == 0) return body;
-            if (slot < 0 && body[2] == STATUS_BITMAP) return body;
-            if (slot >= 0 && body[2] == STATUS && (body[3] & 255) == slot) return body;
-            return null;
+            return body != null && body.length >= 4 && (body[0] & 255) == session && match.test(body)
+                    ? body : null;
         }
 
         private byte[] reassemble(byte[] data) {
@@ -148,23 +222,158 @@ final class TimerProtocol {
         return slots;
     }
 
+    static byte[] scalar(int tag, int value) {
+        return new byte[]{(byte) tag, (byte) value};
+    }
+
+    static int brightness(int percent) {
+        if (percent < 0 || percent > 100) throw new IllegalArgumentException("亮度须在 0–100% 之间");
+        return (percent * 255 + 50) / 100;
+    }
+
+    static byte[] channels(int[] values) {
+        return new byte[]{(byte) 0x83, (byte) 0xc0, (byte) values[0], (byte) values[1],
+                (byte) values[2], (byte) values[3], 0, 0};
+    }
+
+    static boolean recordMatches(byte[] reply, byte[] record) {
+        if (reply == null || reply[2] != STATUS || reply.length < 3 + record.length) return false;
+        for (int i = 0; i < record.length; i++) if (reply[i + 3] != record[i]) return false;
+        return zeroTail(reply, 3 + record.length);
+    }
+
+    static boolean sameSlot(byte[] first, byte[] next) {
+        return first != null && next != null && first[2] == STATUS && next[2] == STATUS
+                && Arrays.equals(Arrays.copyOfRange(first, 3, first.length), Arrays.copyOfRange(next, 3, next.length));
+    }
+
+    private static boolean zeroTail(byte[] data, int offset) {
+        for (int i = offset; i < data.length; i++) if (data[i] != 0) return false;
+        return true;
+    }
+
+    static final class Actions {
+        Integer power;
+        Integer master;
+        int[] channels;
+        Integer fade;
+        boolean complete = true;
+
+        static Actions parse(byte[] data, int offset) {
+            Actions actions = new Actions();
+            while (offset + 1 < data.length && data[offset] != 0) {
+                int tag = data[offset] & 255;
+                int value = data[offset + 1] & 255;
+                if (tag == 0x83 && value == 0xc0 && actions.channels == null && offset + 8 <= data.length) {
+                    if (data[offset + 6] != 0 || data[offset + 7] != 0) actions.complete = false;
+                    actions.channels = new int[4];
+                    for (int i = 0; i < 4; i++) actions.channels[i] = data[offset + i + 2] & 255;
+                    offset += 8;
+                    continue;
+                }
+                if (tag == 0x10 && value <= 1 && actions.power == null) actions.power = value;
+                else if (tag == 0x11 && actions.master == null) actions.master = value;
+                else if (tag == 0x41 && actions.fade == null) actions.fade = value;
+                else break;
+                offset += 2;
+            }
+            actions.complete &= zeroTail(data, offset);
+            return actions;
+        }
+
+        boolean contains(byte[] expected) {
+            switch (expected[0] & 255) {
+                case 0x10: return power != null && power == (expected[1] & 255);
+                case 0x11: return master != null && master == (expected[1] & 255);
+                case 0x83: return channels != null && Arrays.equals(expected, channels(channels));
+                default: return false;
+            }
+        }
+
+        String description() {
+            List<String> labels = new ArrayList<>();
+            if (power != null) labels.add(power == 1 ? "开灯" : "关灯");
+            if (master != null) labels.add("总亮度 " + percent(master) + "%");
+            if (channels != null) {
+                List<String> levels = new ArrayList<>();
+                for (int i = 0; i < 4; i++) levels.add("通道 " + (i + 1) + " " + percent(channels[i]) + "%");
+                labels.add(String.join("、", levels));
+            }
+            if (fade != null) labels.add(duration(fade));
+            if (!complete) labels.add("有未识别动作");
+            return labels.isEmpty() ? "无已识别动作" : String.join(" · ", labels);
+        }
+
+        byte[] encodeTimer() {
+            int extras = (power == null ? 0 : 1) + (master == null ? 0 : 1) + (fade == null ? 0 : 1);
+            if (channels != null && extras > 1) {
+                throw new IllegalArgumentException("四通道最多与开关、总亮度、渐变中的一项同时保存");
+            }
+            if (channels == null && power == null && master == null) {
+                throw new IllegalArgumentException("请选择开关、总亮度或四通道动作");
+            }
+            byte[] data = channels == null ? new byte[0] : channels(channels);
+            if (power != null && power == 0 && fade != null && channels == null) {
+                data = prepend(data, scalar(0x41, fade));
+                if (master != null) data = prepend(data, scalar(0x11, master));
+                return prepend(data, scalar(0x10, power));
+            }
+            if (power != null) data = prepend(data, scalar(0x10, power));
+            if (master != null) data = prepend(data, scalar(0x11, master));
+            if (fade != null) data = prepend(data, scalar(0x41, fade));
+            return data;
+        }
+    }
+
+    static final class Schedule {
+        final int mask;
+        final int hour;
+        final int minute;
+        final int second;
+        final Actions actions;
+
+        Schedule(int mask, int hour, int minute, int second, Actions actions) {
+            if (mask < 0x81 || mask > 0xff || hour < 0 || hour > 23 || minute < 0 || minute > 59
+                    || second < 0 || second > 59) throw new IllegalArgumentException("请核对时间与重复星期");
+            this.mask = mask;
+            this.hour = hour;
+            this.minute = minute;
+            this.second = second;
+            this.actions = actions;
+        }
+
+        String time() {
+            return second == 0 ? String.format(Locale.ROOT, "%02d:%02d", hour, minute)
+                    : String.format(Locale.ROOT, "%02d:%02d:%02d", hour, minute, second);
+        }
+
+        byte[] record(int slot) {
+            return prepend(new byte[]{(byte) slot, (byte) mask, (byte) hour, (byte) minute, (byte) second, 0x16},
+                    actions.encodeTimer());
+        }
+    }
+
     static final class Entry {
         final int slot;
         final String time;
         final String days;
         final String action;
         final boolean warning;
+        final byte[] reply;
+        final Schedule schedule;
 
-        Entry(int slot, String time, String days, String action, boolean warning) {
+        Entry(int slot, String time, String days, String action, boolean warning, byte[] reply, Schedule schedule) {
             this.slot = slot;
             this.time = time;
             this.days = days;
             this.action = action;
             this.warning = warning;
+            this.reply = reply;
+            this.schedule = schedule;
         }
 
         static Entry unread(int slot, String reason) {
-            return new Entry(slot, "未读到记录", "", reason, true);
+            return new Entry(slot, "未读到记录", "", reason, true, null, null);
         }
 
         static Entry parse(byte[] reply) {
@@ -174,54 +383,55 @@ final class TimerProtocol {
             int hour = reply[5] & 255;
             int minute = reply[6] & 255;
             int second = reply[7] & 255;
-            if ((mask & 128) == 0 || hour >= 24 || minute >= 60 || second >= 60) {
-                return unread(slot, "灯具回报了暂不支持的定时格式，可刷新核对");
+            if (mask < 0x81 || hour >= 24 || minute >= 60 || second >= 60) {
+                return new Entry(slot, "未知时间", "", "灯具回报了暂不支持的定时格式", true, reply, null);
             }
             List<String> days = new ArrayList<>();
             for (int i = 0; i < 7; i++) {
                 if ((mask & (1 << i)) != 0) days.add("周" + "一二三四五六日".charAt(i));
             }
-            String when = second == 0 ? String.format(Locale.ROOT, "%02d:%02d", hour, minute)
-                    : String.format(Locale.ROOT, "%02d:%02d:%02d", hour, minute, second);
             String repeat = days.size() == 7 ? "每天" : days.isEmpty() ? "星期未指定" : String.join("、", days);
-            if ((reply[8] & 255) != 0x16) return new Entry(slot, when, repeat, "暂不支持的定时动作", true);
-            List<String> actions = new ArrayList<>();
-            int offset = 9;
-            while (offset + 1 < reply.length && reply[offset] != 0) {
-                int tag = reply[offset] & 255;
-                int value = reply[offset + 1] & 255;
-                if (tag == 0x83 && value == 0xc0 && offset + 8 <= reply.length) {
-                    List<String> channels = new ArrayList<>();
-                    for (int i = 0; i < 4; i++) channels.add("通道 " + (i + 1) + " " + percent(reply[offset + 2 + i]) + "%");
-                    actions.add(String.join("、", channels));
-                    offset += 8;
-                    continue;
-                }
-                if (tag == 0x10 && value <= 1) actions.add(value == 1 ? "开灯" : "关灯");
-                else if (tag == 0x11) actions.add("总亮度 " + percent(reply[offset + 1]) + "%");
-                else if (tag == 0x41) actions.add(duration(value));
-                else break;
-                offset += 2;
+            Actions actions = Actions.parse(reply, 9);
+            Schedule schedule = new Schedule(mask, hour, minute, second, actions);
+            if ((reply[8] & 255) != 0x16) {
+                return new Entry(slot, schedule.time(), repeat, "暂不支持的定时动作", true, reply, null);
             }
-            boolean unknown = offset < reply.length && reply[offset] != 0;
-            if (unknown) actions.add("有未识别动作");
-            return new Entry(slot, when, repeat, actions.isEmpty() ? "无已识别动作" : String.join(" · ", actions),
-                    unknown || actions.isEmpty());
+            boolean editable = actions.complete && (actions.power != null || actions.master != null || actions.channels != null)
+                    && (actions.fade == null || actions.fade != 255);
+            return new Entry(slot, schedule.time(), repeat, actions.description(), !editable, reply, editable ? schedule : null);
         }
     }
 
-    private static int percent(byte value) {
+    static int percent(int value) {
         return ((value & 255) * 100 + 127) / 255;
     }
 
     private static String duration(int value) {
         if (value == 255) return "渐变时长未指定";
-        int[] base = {0, 7, 3, 4};
-        int[] units = {100, 1000, 30000, 600000};
-        int ms = (base[value >>> 6] + (value & 63)) * units[value >>> 6];
+        int ms = durationMs(value);
         if (ms >= 3600000 && ms % 3600000 == 0) return "渐变 " + ms / 3600000 + " 小时";
         if (ms >= 60000 && ms % 60000 == 0) return "渐变 " + ms / 60000 + " 分钟";
-        return "渐变 " + (ms % 1000 == 0 ? Integer.toString(ms / 1000) : (ms / 1000.0)) + " 秒";
+        return "渐变 " + fadeSeconds(value) + " 秒";
+    }
+
+    private static int durationMs(int value) {
+        int[] base = {0, 7, 3, 4};
+        int[] units = {100, 1000, 30000, 600000};
+        return (base[value >>> 6] + (value & 63)) * units[value >>> 6];
+    }
+
+    static String fadeSeconds(int value) {
+        return BigDecimal.valueOf(durationMs(value), 3).stripTrailingZeros().toPlainString();
+    }
+
+    static int fadeCode(String seconds) {
+        if (seconds.matches("[0-9]{1,5}(\\.[0-9]{1,3})?")) {
+            BigDecimal ms = new BigDecimal(seconds).movePointRight(3);
+            for (int code = 0; code < 255; code++) {
+                if (ms.compareTo(BigDecimal.valueOf(durationMs(code))) == 0) return code;
+            }
+        }
+        throw new IllegalArgumentException("灯具无法表示该渐变时长，可尝试 0.1、10、30、90、300 或 1800 秒");
     }
 
     private static int word(byte[] data, int start) {

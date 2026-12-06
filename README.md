@@ -1,13 +1,13 @@
 # BetterKeloray
 
-Keloray Light 四通道灯具的定时编排和本地蓝牙工具。可以在浏览器编辑曲线，在电脑上读写灯具定时，也可以用 Android Demo 查看已保存的定时。
+Keloray Light 四通道灯具的定时编排和本地蓝牙工具。可以在浏览器编辑曲线，在电脑和 Android 手机上直接控制灯光及管理灯具定时。
 
 | 入口 | 用途 |
 | --- | --- |
 | [Keloray Light Scheduler.html](Keloray%20Light%20Scheduler.html) | 编辑四通道曲线，预览相对出光，导入和导出方案，生成发送清单 |
 | `tools/windows_ble_demo.py` | Windows 用本机蓝牙读写灯具，使用 Android Demo 导出的加密备份 |
 | `tools/usb_ble_demo.py` | 电脑经 ADB 和 Android 手机读写灯具 |
-| `android-demo/` | Android Demo，支持直接读取定时以及配置备份和恢复 |
+| `android-demo/` | Android 本机蓝牙控制、定时管理、实时日志及配置备份和恢复 |
 
 灯具需要已经入网。电脑和手机端的本地操作使用现有入网配置。独立首次配对仍在验证，细节见[开发日志](DEVLOG.md)。
 
@@ -21,34 +21,43 @@ Keloray Light 四通道灯具的定时编排和本地蓝牙工具。可以在浏
 
 ## 安装 Android Demo
 
-手机需要 Android 12 或以上，并支持 BLE 广播。电脑端命令需要 Python 3.11 或以上与 PyCryptodome。构建 APK 还需要 JDK、ADB、Android SDK Platform 34 和 Build Tools 36.1.0。
+手机需要 Android 12 或以上，并支持 BLE 广播。把生成的 `android-demo/build/KelorayDemo.apk` 传到手机，在文件管理器中打开安装。更新已有 Demo 时使用同一签名的 APK 覆盖安装，保留现有灯具配置。
+
+自行构建 APK 需要 Python 3.11 或以上、JDK、Android SDK Platform 34 和 Build Tools 36.1.0。ADB 可用于从电脑安装。
+
+```powershell
+python tools/build_android_demo.py --sdk 'C:\path\to\Android\Sdk' --jdk 'C:\path\to\jdk'
+```
+
+打开手机蓝牙，为 Demo 授予「附近的设备」权限。已有配置可直接使用。新手机在「备份 → 从加密备份恢复」选择 `.klr` 并输入密码，恢复后即可在灯旁操作。
+
+### 手机直接控制灯具
+
+- 「灯光」可读开关、总亮度及四通道状态，也可分别发送开关、总亮度和四通道亮度。
+- 「定时 → 从灯具刷新」读取灯具位图及占用槽位。可以按每周重复新增定时，设置时间、星期、开关、亮度和渐变。新增自动选空槽，编辑会先核对原内容，保存后独立读回比对。渐变按秒输入。选四通道时，最多同时设置开关、总亮度、渐变中的一项。
+- 「删除」清理单个槽位，「清空」可选择全部或首尾均包含的槽位范围。确认后执行，再读位图核对。
+- 「日志」显示操作、已认证的灯具回包和重试记录。
+
+### 从已配对的原 App 初次导出配置
+
+手头只有原 App 的现有灯具配置时，可用已授权的 root 手机通过 USB 导入 Demo。把示例 MAC 换成目标灯具的地址。
 
 ```powershell
 python -m pip install pycryptodome
-python tools/build_android_demo.py --sdk 'C:\path\to\Android\Sdk' --jdk 'C:\path\to\jdk'
-adb install -r android-demo/build/KelorayDemo.apk
-adb shell am start -n dev.betterkeloray.demo/.MainActivity
-```
-
-打开手机蓝牙，为 Demo 授予「附近的设备」权限。使用 ADB 时，手机要允许 USB 调试，并通过原 App 完成目标灯具的配对。此工具使用已授权的 root ADB 读取该灯具的现有通信配置。
-
-### 手机直接刷新定时
-
-首次通过 USB 导入现有灯具配置。把示例 MAC 换成目标灯具的地址。
-
-```powershell
 python tools/usb_ble_demo.py --mac 120d4abb9113 setup-standalone
 ```
 
-导入后可以断开 USB。在灯旁打开「定时列表」，点「从灯具刷新」。Demo 会读取位图并逐个查询占用槽位，显示时间、星期、动作和渐变。「实时日志」可查看收发和重试进度。
+完成导入即可断开 USB，并在手机 Demo 备份配置，供以后直接从文件恢复。
 
 ### 备份和恢复配置
 
-在手机 Demo 选择「灯具备份 → 导出加密备份」，设定至少 12 个字符的密码并保存 `.klr`。换手机或重装 Demo 后，可从「灯具备份 → 从加密备份恢复」导入，再刷新定时验证。
+在手机 Demo 选择「备份 → 导出加密备份」，设定至少 12 个字符的密码并保存 `.klr`。换手机或重装 Demo 后，可从「备份 → 从加密备份恢复」导入，再刷新定时验证。
 
-备份保存灯具的通信配置，定时在恢复后从灯具读回。恢复要求灯具继续保留原入网配置。备份文件和密码由设备所有者保存。
+每份 `.klr` 保存一盏已入网灯具的蓝牙 MAC、灯具与控制器短地址、网络标识、IV 索引和两把通信密钥。恢复要求灯具仍保留原入网配置，定时和亮度状态可在恢复后从灯具读取。备份文件和密码由设备所有者保存。 [字段与恢复范围](PROTOCOL_NOTES.md#灯具加密备份)
 
 ## 电脑读写灯具
+
+电脑端命令需要 Python 3.11 或以上与 PyCryptodome。
 
 ### Windows 本机蓝牙
 

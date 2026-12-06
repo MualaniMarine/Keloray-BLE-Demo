@@ -64,7 +64,7 @@ public final class UsbReceiver extends BroadcastReceiver {
             emit(token, "ERROR invalid_destination");
             return;
         }
-        if (busy() || TimerReader.busy()) {
+        if (busy() || LampSession.busy()) {
             emit(token, "ERROR radio_busy");
             return;
         }
@@ -134,7 +134,7 @@ public final class UsbReceiver extends BroadcastReceiver {
             String mode = intent.getStringExtra("mode");
             if ("key".equals(mode)) {
                 setResultData(LampProfile.publicKey());
-            } else if ("install".equals(mode) && !TimerReader.busy()) {
+            } else if ("install".equals(mode) && !LampSession.busy()) {
                 LampProfile.install(context, intent.getStringExtra("profile"));
                 setResultData("installed");
                 DemoLog.post("灯具配置已导入，可以直接刷新定时");

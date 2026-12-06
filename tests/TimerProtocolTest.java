@@ -1,6 +1,7 @@
 package dev.betterkeloray.demo;
 
 import java.util.Arrays;
+import java.util.List;
 
 final class TimerProtocolTest {
     // Synthetic keys and vectors encoded by the existing Python protocol implementation.
@@ -25,10 +26,48 @@ final class TimerProtocolTest {
         require(entry.slot == 2 && entry.time.equals("05:16") && entry.days.equals("周日"), "weekly time");
         require(!entry.warning && entry.action.equals("通道 1 10%、通道 2 20%、通道 3 30%、通道 4 40% · 渐变 10 秒"),
                 "channel brightness and fade");
+        byte[] edited = entry.schedule.record(2);
+        require(TimerProtocol.recordMatches(entry.reply, edited), "editable schedule keeps wire values");
+        byte[] command = TimerProtocol.timerWrite(edited);
+        List<byte[]> writes = protocol.frames(0x123, 0x123, command);
+        writes.addAll(protocol.frames(0x125, 0x123, 0x123, command));
+        String[] expected = {
+                "d5db9d2f7a8be536a9f857005d82e8137dba93124a5894e79f96",
+                "d5b5a6a8aedc793f85daad1d108438c6c3194495d26d32e3fdd9",
+                "d5ab124b3f1c7a9893f019d095156a614d92fbf6239b0bd43abc",
+                "d59ce24c8039ca916fa3fd5a9d6cc846de874e6b10b613087334"
+        };
+        require(writes.size() == expected.length, "segmented timer write with retransmission");
+        for (int i = 0; i < expected.length; i++) require(Arrays.equals(writes.get(i), hex(expected[i])), "write frame " + i);
+        require(Arrays.equals(TimerProtocol.timerDelete(2), hex("cd0502")), "timer delete request");
+        require(Arrays.equals(TimerProtocol.lightWrite(TimerProtocol.scalar(0x10, 1)), hex("d61001")), "power write");
+        require(Arrays.equals(TimerProtocol.lightQuery(0x83), hex("d583")), "individual channel query");
+        TimerProtocol.Actions status = TimerProtocol.Actions.parse(hex("a0d91001116683c01a334d660000"), 2);
+        require(status.contains(hex("1001")) && status.contains(hex("1166")) && status.contains(hex("83c01a334d660000"))
+                && !status.contains(hex("1000")), "status must match the requested value");
+        TimerProtocol.Actions fadeOff = new TimerProtocol.Actions();
+        fadeOff.power = 0;
+        fadeOff.fade = TimerProtocol.fadeCode("30");
+        require(Arrays.equals(fadeOff.encodeTimer(), hex("41571000")), "original fade-to-off order");
+        require(TimerProtocol.fadeCode("1.5") == 0x0f && TimerProtocol.fadeCode("90") == 0x80, "exact fade encoding");
+        try {
+            TimerProtocol.fadeCode("6.5");
+            throw new AssertionError("unsupported fade was accepted");
+        } catch (IllegalArgumentException expectedError) {
+            // Between the 6.3 s and 7 s protocol steps.
+        }
+
+        entry.schedule.actions.power = 1;
+        try {
+            entry.schedule.record(2);
+            throw new AssertionError("unsupported timer combination was accepted");
+        } catch (IllegalArgumentException expectedError) {
+            // The lamp rejected channel + fade + power in the original captures.
+        }
 
         byte[] badCrc = hex("d5a57d57113c845ed6cd363ebeacdd9ac9b05fe41f611271fc0a");
         require(timerReply.accept(first) == null && timerReply.accept(badCrc) == null, "invalid CRC in authenticated reply");
-        System.out.println("PASS: V2 request, bitmap, reply authentication, segmented timer, week mask and CRC rejection.");
+        System.out.println("PASS: authenticated queries, segmented writes and readback, delete, controls, fade and CRC.");
     }
 
     private static byte[] hex(String value) {
