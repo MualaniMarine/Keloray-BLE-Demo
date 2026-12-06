@@ -895,18 +895,28 @@ def delete_timer(link, args):
 
 def clear_timers(link, args):
     capacity, occupied = display_bitmap(link.read("timers"))
-    if not occupied:
-        print_result("清空定时结果", "读回确认所有定时槽已为空。", bitmap_summary(capacity, occupied))
+    first, last = args.slot_range or (0, capacity - 1)
+    if last >= capacity:
+        raise ValueError(f"槽位 {last} 超出灯具支持的范围 0–{capacity - 1}")
+    scope = "所有定时槽" if args.slot_range is None else f"槽位 {first}–{last}"
+
+    def in_scope(slots):
+        return [slot for slot in slots if first <= slot <= last]
+
+    selected = in_scope(occupied)
+    if not selected:
+        print_result("清空定时结果", f"读回确认{scope}已为空。", bitmap_summary(capacity, occupied))
         return 0
 
-    print(bitmap_summary(capacity, occupied))
-    if not args.force and not confirm(f"清空这盏灯的全部 {len(occupied)} 个定时？"):
+    print(f"待清空槽位 · {'、'.join(map(str, selected))}")
+    if not args.force and not confirm(f"清空{scope}中的 {len(selected)} 个定时？"):
         print_result("清空定时结果", "已取消清空。")
         return 1
 
-    _, current = slots_from_reply(link.read("timers"))
-    if current and current != occupied:
-        print_result("清空定时结果", "占用槽位已变化，未发送删除，请重新运行命令。")
+    current_capacity, current = slots_from_reply(link.read("timers"))
+    current = in_scope(current)
+    if current_capacity != capacity or not set(current).issubset(selected):
+        print_result("清空定时结果", "待清空的槽位已变化，未发送删除，请重新运行命令。")
         return 2
 
     issues = {}
@@ -918,17 +928,31 @@ def clear_timers(link, args):
             issues[slot] = str(error)
 
     try:
-        capacity, remaining = display_bitmap(link.read("timers"))
+        final_capacity, occupied = display_bitmap(link.read("timers"))
+        if final_capacity != capacity:
+            raise ValueError("定时槽容量发生变化")
     except (ValueError, OSError, subprocess.SubprocessError) as error:
-        print_result("清空定时结果", f"无法读回最终位图，未能确认全空。{error}")
+        print_result("清空定时结果", f"{scope}的最终状态未确认。{error}")
         return 2
 
+    remaining = in_scope(occupied)
     if remaining:
+        pending = "、".join(map(str, remaining))
         details = [f"槽位 {slot} · {issues[slot]}" for slot in remaining if slot in issues]
-        print_result("清空定时结果", "灯具仍有占用槽位。", bitmap_summary(capacity, remaining), *details)
+        print_result("清空定时结果", f"{scope}未全部清空。仍占用的槽位 {pending}", *details)
         return 2
-    print_result("清空定时结果", "读回确认所有定时槽已为空。", bitmap_summary(capacity, remaining))
+    print_result("清空定时结果", f"读回确认{scope}已为空。", bitmap_summary(capacity, occupied))
     return 0
+
+
+def parse_slot_range(value):
+    bounds = re.fullmatch(r"([0-9]{1,3})-([0-9]{1,3})", value)
+    if not bounds:
+        raise argparse.ArgumentTypeError("槽位范围格式为 起始-结束，例如 3-8")
+    first, last = map(int, bounds.groups())
+    if not 0 <= first <= last <= 254:
+        raise argparse.ArgumentTypeError("槽位范围须按升序指定，编号在 0–254 之间")
+    return first, last
 
 
 def add_lamp_commands(modes, *, default_status_tag=None):
@@ -953,8 +977,10 @@ def add_lamp_commands(modes, *, default_status_tag=None):
     delete = modes.add_parser("delete-slot", help="delete a timer and verify its bitmap entry is clear")
     delete.add_argument("slot", type=int, choices=range(40), metavar="SLOT")
     delete.add_argument("--expect-record", help="only delete if the stored record matches these hex bytes")
-    clear = modes.add_parser("clear-timers", help="delete all timers and verify that the lamp bitmap is empty")
-    clear.add_argument("--force", action="store_true", help="clear all occupied timer slots without prompting")
+    clear = modes.add_parser("clear-timers", help="clear all timers or a selected range, then verify the lamp bitmap")
+    clear.add_argument("--range", dest="slot_range", type=parse_slot_range, metavar="FIRST-LAST",
+                       help="clear only the inclusive slot range (default: all slots)")
+    clear.add_argument("--force", action="store_true", help="clear the selected timer slots without prompting")
     power = modes.add_parser("power", help="turn the paired light on or off")
     power.add_argument("value", choices=("on", "off"))
     master = modes.add_parser("master", help="set overall brightness in percent")

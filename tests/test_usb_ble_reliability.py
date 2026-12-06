@@ -48,6 +48,31 @@ class FakeLamp:
         return None if effect == "saved_without_ack" else bytes.fromhex("01 cd 00 00")
 
 
+class FakeTimerSlots:
+    def __init__(self, occupied, *, rejected=(), missing_ack=()):
+        self.occupied = set(occupied)
+        self.rejected = set(rejected)
+        self.missing_ack = set(missing_ack)
+        self.deleted = []
+        self.bitmap_reads = 0
+
+    def read(self, operation):
+        assert operation == "timers"
+        self.bitmap_reads += 1
+        return bitmap(self.occupied)
+
+    def request(self, operation, make_data):
+        assert operation == "timer-result"
+        data = make_data(1)
+        assert data[:3] == bytes.fromhex("01 cd 05") and len(data) == 4
+        slot = data[3]
+        self.deleted.append(slot)
+        if slot in self.rejected:
+            return bytes.fromhex("01 cd 00 02")
+        self.occupied.discard(slot)
+        return None if slot in self.missing_ack else bytes.fromhex("01 cd 00 00")
+
+
 class ReliabilityTests(unittest.TestCase):
     def setUp(self):
         quiet = contextlib.redirect_stdout(io.StringIO())
@@ -300,6 +325,64 @@ class ReliabilityTests(unittest.TestCase):
         confirmation.assert_not_called()
         self.assertEqual(lamp.requests, [])
         self.assertEqual(lamp.record, replacement)
+
+    def test_clear_timers_defaults_to_all_and_confirms_once(self):
+        lamp = FakeTimerSlots([0, 2, 39], missing_ack=[2])
+        output = io.StringIO()
+        with patch("builtins.input", return_value="y") as confirmation, contextlib.redirect_stdout(output):
+            self.assertEqual(demo.clear_timers(lamp, SimpleNamespace(force=False, slot_range=None)), 0)
+        confirmation.assert_called_once()
+        self.assertEqual(lamp.deleted, [0, 2, 39])
+        self.assertEqual(lamp.bitmap_reads, 3)
+        self.assertFalse(lamp.occupied)
+        self.assertIn("读回确认所有定时槽已为空", output.getvalue())
+
+    def test_clear_timers_force_only_clears_the_inclusive_range(self):
+        lamp = FakeTimerSlots([2, 3, 5, 8, 9])
+        options = SimpleNamespace(force=True, slot_range=demo.parse_slot_range("3-8"))
+        with patch("builtins.input") as confirmation:
+            self.assertEqual(demo.clear_timers(lamp, options), 0)
+        confirmation.assert_not_called()
+        self.assertEqual(lamp.deleted, [3, 5, 8])
+        self.assertEqual(lamp.occupied, {2, 9})
+
+    def test_clear_timers_reports_partial_failure_and_the_remaining_slot(self):
+        lamp = FakeTimerSlots([2, 3, 5, 8, 9], rejected=[5])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(demo.clear_timers(lamp, SimpleNamespace(force=True, slot_range=(3, 8))), 2)
+        self.assertEqual(lamp.deleted, [3, 5, 8])
+        self.assertEqual(lamp.occupied, {2, 5, 9})
+        self.assertIn("槽位 3–8未全部清空。仍占用的槽位 5", output.getvalue())
+
+    def test_clear_timers_will_not_add_an_unconfirmed_slot(self):
+        lamp = FakeTimerSlots([3, 8])
+
+        def accept(_prompt):
+            lamp.occupied.add(5)
+            return "y"
+
+        with patch("builtins.input", side_effect=accept):
+            self.assertEqual(demo.clear_timers(lamp, SimpleNamespace(force=False, slot_range=(3, 8))), 2)
+        self.assertEqual(lamp.deleted, [])
+
+    def test_clear_timers_cannot_succeed_without_final_readback(self):
+        lamp = FakeTimerSlots([3])
+        output = io.StringIO()
+        with patch.object(lamp, "read", side_effect=[bitmap([3]), bitmap([3]), OSError("offline")]), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(demo.clear_timers(lamp, SimpleNamespace(force=True, slot_range=None)), 2)
+        self.assertEqual(lamp.deleted, [3])
+        self.assertIn("最终状态未确认", output.getvalue())
+
+    def test_clear_timers_rejects_invalid_ranges_before_sending(self):
+        for value in ("8-3", "3..8", "-1-2", "0-255"):
+            with self.subTest(value=value), self.assertRaises(demo.argparse.ArgumentTypeError):
+                demo.parse_slot_range(value)
+        lamp = FakeTimerSlots([3])
+        with self.assertRaisesRegex(ValueError, "超出灯具支持的范围"):
+            demo.clear_timers(lamp, SimpleNamespace(force=True, slot_range=(3, 40)))
+        self.assertEqual(lamp.deleted, [])
 
     def test_occupied_write_retries_only_while_confirmed_record_remains(self):
         original = bytes.fromhex("27 ff 06 1e 00 16 11 66")
