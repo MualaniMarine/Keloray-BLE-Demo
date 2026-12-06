@@ -1,0 +1,7 @@
+$secure = Read-Host "Keloray备份密码" -AsSecureString
+
+$env:KELORAY_BACKUP_PASSWORD = (
+    [PSCredential]::new("keloray", $secure)
+).GetNetworkCredential().Password
+
+shanhuguan1230

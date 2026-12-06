@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "days": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+  ],
+  "previewDay": 0,
+  "carry": true,
+  "gap": 1,
+  "order": "channel",
+  "assign": "auto",
+  "fadeMode": "default",
+  "initialOn": false,
+  "initialFade": 0.08333333333333333,
+  "initialTotal": 100,
+  "initialChannels": [
+    100,
+    100,
+    100,
+    100
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "enabled": true,
+      "time": "06:59",
+      "sw": true,
+      "on": true,
+      "total": true,
+      "tv": 10,
+      "fade": true,
+      "fv": 1,
+      "ch": false,
+      "cv": [
+        30,
+        50,
+        30,
+        10
+      ]
+    },
+    {
+      "id": 2,
+      "enabled": true,
+      "time": "07:00",
+      "sw": false,
+      "on": true,
+      "total": true,
+      "tv": 30,
+      "fade": true,
+      "fv": 30,
+      "ch": true,
+      "cv": [
+        40,
+        40,
+        80,
+        80
+      ]
+    },
+    {
+      "id": 3,
+      "enabled": true,
+      "time": "08:00",
+      "sw": false,
+      "on": true,
+      "total": true,
+      "tv": 50,
+      "fade": true,
+      "fv": 30,
+      "ch": false,
+      "cv": [
+        30,
+        50,
+        30,
+        10
+      ]
+    },
+    {
+      "id": 4,
+      "enabled": true,
+      "time": "15:00",
+      "sw": false,
+      "on": true,
+      "total": true,
+      "tv": 30,
+      "fade": true,
+      "fv": 90,
+      "ch": false,
+      "cv": [
+        30,
+        50,
+        30,
+        10
+      ]
+    },
+    {
+      "id": 5,
+      "enabled": true,
+      "time": "17:00",
+      "sw": false,
+      "on": true,
+      "total": true,
+      "tv": 20,
+      "fade": true,
+      "fv": 60,
+      "ch": false,
+      "cv": [
+        30,
+        50,
+        30,
+        10
+      ]
+    },
+    {
+      "id": 6,
+      "enabled": true,
+      "time": "18:30",
+      "sw": true,
+      "on": false,
+      "total": false,
+      "tv": 100,
+      "fade": true,
+      "fv": 60,
+      "ch": false,
+      "cv": [
+        30,
+        50,
+        30,
+        10
+      ]
+    }
+  ]
+}

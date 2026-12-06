@@ -1,0 +1,66 @@
+# Original application and reverse engineering files
+/KelorayOrigin/
+*.apk
+*.dex
+*.smali
+
+# Android build artifacts
+/android-demo/build/
+.gradle/
+build/
+local.properties
+*.jks
+*.keystore
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+
+# Local databases and backups
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.bak
+*.backup
+
+# Bluetooth captures and logs
+*.btsnoop
+*.pcap
+*.pcapng
+*.log
+
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*pairing*.json
+*credentials*.json
+*state*.json
+
+# IDE
+.idea/
+.vscode/
+.vs/
+*.iml
+
+# Operating system
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Temporary files
+*.tmp
+*.temp
+*.swp
