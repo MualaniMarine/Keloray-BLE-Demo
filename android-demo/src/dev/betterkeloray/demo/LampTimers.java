@@ -6,7 +6,7 @@ import java.util.Locale;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
-final class LampTimers {
+final class LampTimers implements PlanBatch.Link {
     private final LampSession session;
     private final Consumer<String> progress;
 
@@ -163,7 +163,29 @@ final class LampTimers {
         });
     }
 
-    private void read(int slot, Consumer<byte[]> result) {
+    @Override
+    public void bitmap(Consumer<PlanBatch.Bitmap> result) {
+        read(-1, reply -> {
+            PlanBatch.Bitmap bitmap = null;
+            if (reply != null && reply[2] != 0) {
+                try {
+                    bitmap = new PlanBatch.Bitmap(reply[3] & 255, TimerProtocol.slots(reply));
+                } catch (IllegalArgumentException invalid) {
+                    DemoLog.add(invalid.getMessage());
+                }
+            }
+            result.accept(bitmap);
+        });
+    }
+
+    @Override
+    public void write(byte[] record, Consumer<byte[]> result) {
+        session.request("写入槽位 " + (record[0] & 255), TimerProtocol.timerWrite(record),
+                TimerProtocol::timerResult, 1, result);
+    }
+
+    @Override
+    public void read(int slot, Consumer<byte[]> result) {
         session.request(slot < 0 ? "读取定时位图" : "读取槽位 " + slot, TimerProtocol.timerQuery(slot),
                 TimerProtocol.timerReply(slot), LampSession.READ_ATTEMPTS, result);
     }

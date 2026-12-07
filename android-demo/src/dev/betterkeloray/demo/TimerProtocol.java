@@ -386,11 +386,7 @@ final class TimerProtocol {
             if (mask < 0x81 || hour >= 24 || minute >= 60 || second >= 60) {
                 return new Entry(slot, "未知时间", "", "灯具回报了暂不支持的定时格式", true, reply, null);
             }
-            List<String> days = new ArrayList<>();
-            for (int i = 0; i < 7; i++) {
-                if ((mask & (1 << i)) != 0) days.add("周" + "一二三四五六日".charAt(i));
-            }
-            String repeat = days.size() == 7 ? "每天" : days.isEmpty() ? "星期未指定" : String.join("、", days);
+            String repeat = weekdays(mask);
             Actions actions = Actions.parse(reply, 9);
             Schedule schedule = new Schedule(mask, hour, minute, second, actions);
             if ((reply[8] & 255) != 0x16) {
@@ -400,6 +396,14 @@ final class TimerProtocol {
                     && (actions.fade == null || actions.fade != 255);
             return new Entry(slot, schedule.time(), repeat, actions.description(), !editable, reply, editable ? schedule : null);
         }
+    }
+
+    static String weekdays(int mask) {
+        List<String> days = new ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+            if ((mask & (1 << i)) != 0) days.add("周" + "一二三四五六日".charAt(i));
+        }
+        return days.size() == 7 ? "每天" : days.isEmpty() ? "星期未指定" : String.join("、", days);
     }
 
     static int percent(int value) {

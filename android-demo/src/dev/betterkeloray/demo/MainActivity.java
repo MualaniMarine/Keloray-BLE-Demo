@@ -104,6 +104,13 @@ public final class MainActivity extends Activity {
         command(timerButtons, "新增", () -> editTimer(null));
         command(timerButtons, "清空…", this::clearDialog);
         timerPanel.addView(timerButtons);
+        command(timerPanel, "扫码下发", () -> {
+            if (backups.busy()) {
+                timerStatus.setText("正在处理灯具备份，请稍后重试");
+                return;
+            }
+            startActivity(new Intent(this, PlanActivity.class));
+        });
         timerStatus = new TextView(this);
         timerStatus.setTextSize(14);
         timerStatus.setPadding(0, dp(6), 0, dp(8));
