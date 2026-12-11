@@ -1,4 +1,4 @@
-# BetterKeloray
+# Keloray BLE Demo
 
 Keloray Light 四通道灯具的定时编排和本地蓝牙工具。可以在浏览器编辑曲线，在电脑和 Android 手机上直接控制灯光及管理灯具定时。
 
